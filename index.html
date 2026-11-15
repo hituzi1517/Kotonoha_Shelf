@@ -9,8 +9,9 @@
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png" type="image/png">
 <title>ことのは書架</title>
-<link rel="stylesheet" href="./style.css">
-<script defer src="./app.js"></script>
+<link rel="stylesheet" href="./style.css?v=3">
+<script defer src="./storage.js"></script>
+<script defer src="./app.js?v=3"></script>
 </head>
 <body>
 <a class="skip" href="#workspace">本文へ</a>
@@ -26,6 +27,13 @@
     <nav id="tree" aria-label="シリーズ・章・話"></nav>
   </aside>
   <section class="workspace" id="workspace" tabindex="-1" aria-label="作業エリア">
+    <section class="storage-notice" id="storage-notice" aria-label="保存の状態" hidden>
+      <p id="storage-message" role="status"></p>
+      <div class="actions">
+        <button type="button" id="retry-storage">再試行</button>
+        <button type="button" id="emergency-backup">バックアップを書き出す</button>
+      </div>
+    </section>
     <div id="content"></div>
   </section>
 </main>

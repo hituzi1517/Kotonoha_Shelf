@@ -73,3 +73,5 @@ dialog::backdrop{background:#12251f9e}.dialog-inner{padding:22px}.dialog-header{
 .bulk-list{max-height:38dvh;overflow:auto;margin:0 0 16px;padding-left:26px}
 .bulk-list li{padding:7px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .bulk-list span{display:block;color:var(--muted);font-size:12px}
+.storage-notice{max-width:980px;margin:0 auto 18px;padding:13px 16px;border:1px solid #d6aa8a;border-radius:10px;background:#fff3e8;color:#6d3b26}
+.storage-notice .actions{margin-top:9px}

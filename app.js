@@ -1,6 +1,6 @@
 "use strict";
 
-const KEY = "kotonoha-shelf.v1";
+const LEGACY_KEY = "kotonoha-shelf.v1";
 const LABEL = ["シリーズ", "章", "話"];
 const ICON = ["▤", "▱", "≡"];
 const number = new Intl.NumberFormat("ja-JP");
@@ -12,15 +12,31 @@ const dialog = byId("dialog");
 const dialogBody = byId("dialog-body");
 const expanded = new Set();
 
-let savedRaw = null;
-let dirty = false;
-let storageError = false;
+let revision = null;
+let ready = false;
+let loading = false;
+let legacyCopyAvailable = false;
+let storageError = null;
+let pendingLayout = false;
+let pendingStories = new Set();
+let saveTask = null;
+let refreshPending = false;
+let refreshing = false;
+let updates = null;
+try {
+  if ("BroadcastChannel" in window) updates = new BroadcastChannel("kotonoha-shelf-updates");
+} catch {
+  // Returning to the app also checks for updates when this channel is unavailable.
+}
 let selection = null;
 let toastTimer;
 let shelf = { version: 1, series: [] };
 
 function parseShelf(raw) {
-  const data = JSON.parse(raw);
+  return validateShelf(JSON.parse(raw));
+}
+
+function validateShelf(data) {
   if (data?.version !== 1 || !Array.isArray(data.series)) throw new Error("形式が異なります");
   const ids = new Set();
   function validate(nodes, depth) {
@@ -37,13 +53,6 @@ function parseShelf(raw) {
     });
   }
   return { version: 1, series: validate(data.series, 0) };
-}
-
-try {
-  savedRaw = localStorage.getItem(KEY);
-  if (savedRaw !== null) shelf = parseShelf(savedRaw);
-} catch {
-  storageError = true;
 }
 
 function element(tag, text, className) {
@@ -67,52 +76,195 @@ function toast(message) {
   toastTimer = setTimeout(() => { region.textContent = ""; }, 3800);
 }
 
+function hasUnsavedChanges() {
+  return Boolean(saveTask || pendingLayout || pendingStories.size);
+}
+
 function updateSaveStatus() {
+  const unsaved = hasUnsavedChanges();
   const status = byId("save-status");
-  if (!status) return;
-  status.textContent = storageError ? "保存できませんでした。バックアップから書き出せます。" :
-    dirty ? "未保存" : "自動保存済み";
+  if (status) {
+    if (!ready) status.textContent = "旧版の保存内容";
+    else if (unsaved) status.textContent = storageError ? "未保存" : "保存中…";
+    else status.textContent = "自動保存済み";
+  }
+
+  const notice = byId("storage-notice");
+  notice.hidden = !storageError;
+  if (!storageError) return;
+
+  const conflict = storageError.name === "ShelfConflictError";
+  let message;
+  if (!ready) {
+    message = legacyCopyAvailable
+      ? "保存領域を開けなかったため、旧版で保存した内容を表示しています。"
+      : "端末の保存領域を開けませんでした。";
+  } else if (conflict) {
+    message = unsaved
+      ? "別の画面で本棚が変わりました。この画面の変更を書き出してから開き直してください。"
+      : "保存領域が変わりました。本棚を開き直してください。";
+  } else if (storageError.name === "QuotaExceededError") {
+    message = "端末の保存容量が足りません。原稿を書き出すか、空き容量を確保して再試行してください。";
+  } else {
+    message = unsaved
+      ? "自動保存できませんでした。再試行するか、編集中の原稿を書き出せます。"
+      : "保存済みの本棚を読み込み直せませんでした。";
+  }
+
+  byId("storage-message").textContent = message;
+  byId("retry-storage").hidden = ready && conflict;
+  byId("emergency-backup").hidden = !ready && !legacyCopyAvailable;
 }
 
-function save() {
-  dirty = true;
-  try {
-    if (localStorage.getItem(KEY) !== savedRaw) throw new Error("別のタブで更新されました");
-    const raw = JSON.stringify(shelf);
-    localStorage.setItem(KEY, raw);
-    savedRaw = raw;
-    dirty = false;
-    storageError = false;
-  } catch {
-    if (!storageError) toast("自動保存できませんでした。バックアップから書き出せます。");
-    storageError = true;
-  }
-  updateSaveStatus();
+function storyIds(data) {
+  return new Set(entries(data.series).filter(item => item.depth === 2).map(item => item.node.id));
 }
 
-window.addEventListener("storage", event => {
-  if (event.key !== KEY && event.key !== null) return;
-  if (dirty) {
-    storageError = true;
-    updateSaveStatus();
-    toast("別のタブで更新されました。編集中の内容はバックアップから書き出せます。");
-    return;
-  }
+function readLegacyShelf() {
+  const raw = localStorage.getItem(LEGACY_KEY);
+  return raw === null ? null : parseShelf(raw);
+}
+
+async function loadShelf() {
+  if (loading) return;
+  loading = true;
+  storageError = null;
+  render();
+
+  let legacy = null;
   try {
-    const raw = localStorage.getItem(KEY);
-    shelf = raw === null ? { version: 1, series: [] } : parseShelf(raw);
-    savedRaw = raw;
-    storageError = false;
-    dialog.close();
+    let stored = await shelfStore.read();
+    if (!stored) {
+      legacy = readLegacyShelf();
+      if (legacy) {
+        try {
+          const migrated = await shelfStore.write(null, legacy, storyIds(legacy), true);
+          stored = { revision: migrated, shelf: legacy };
+        } catch (error) {
+          if (error.name !== "ShelfConflictError") throw error;
+          stored = await shelfStore.read();
+          if (!stored) throw error;
+        }
+      }
+    }
+    if (stored) {
+      shelf = validateShelf(stored.shelf);
+      revision = stored.revision;
+    }
+    ready = true;
+  } catch (error) {
+    storageError = error;
+    try {
+      legacy ??= readLegacyShelf();
+    } catch {
+      // An unavailable or invalid legacy copy cannot be used for recovery.
+    }
+    legacyCopyAvailable = Boolean(legacy);
+    if (legacy) shelf = legacy;
+  } finally {
+    loading = false;
     render();
-  } catch {
-    storageError = true;
-    updateSaveStatus();
+    refreshShelf();
   }
+}
+
+function save(stories = [], layoutChanged = true) {
+  pendingLayout ||= layoutChanged;
+  for (const { id } of stories) pendingStories.add(id);
+  return flushChanges();
+}
+
+function flushChanges() {
+  if (saveTask) return saveTask;
+  if (storageError?.name === "ShelfConflictError") {
+    updateSaveStatus();
+    return Promise.resolve(false);
+  }
+  storageError = null;
+  saveTask = writeChanges();
+  updateSaveStatus();
+  return saveTask;
+}
+
+async function writeChanges() {
+  try {
+    while (pendingLayout || pendingStories.size) {
+      const layoutChanged = pendingLayout;
+      const stories = pendingStories;
+      pendingLayout = false;
+      pendingStories = new Set();
+      try {
+        revision = await shelfStore.write(revision, shelf, stories, layoutChanged);
+      } catch (error) {
+        pendingLayout ||= layoutChanged;
+        for (const id of stories) pendingStories.add(id);
+        throw error;
+      }
+      updates?.postMessage(revision);
+    }
+    return true;
+  } catch (error) {
+    storageError = error;
+    return false;
+  } finally {
+    saveTask = null;
+    updateSaveStatus();
+    refreshShelf();
+  }
+}
+
+function requestRefresh() {
+  refreshPending = true;
+  refreshShelf();
+}
+
+async function refreshShelf() {
+  if (!refreshPending || !ready || refreshing || hasUnsavedChanges() || dialog.open) return;
+  const knownRevision = revision;
+  refreshPending = false;
+  refreshing = true;
+  try {
+    const latest = await shelfStore.read(knownRevision);
+    if (revision !== knownRevision || hasUnsavedChanges() || dialog.open) {
+      refreshPending = true;
+      return;
+    }
+    if (latest?.shelf) {
+      shelf = validateShelf(latest.shelf);
+      revision = latest.revision;
+      storageError = null;
+      render();
+    } else if (!latest && knownRevision !== null) {
+      const error = new Error("保存領域が変わりました。");
+      error.name = "ShelfConflictError";
+      throw error;
+    } else if (storageError) {
+      storageError = null;
+      updateSaveStatus();
+    }
+  } catch (error) {
+    storageError = error;
+    updateSaveStatus();
+  } finally {
+    refreshing = false;
+    if (refreshPending) refreshShelf();
+  }
+}
+
+updates?.addEventListener("message", requestRefresh);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") requestRefresh();
 });
+dialog.addEventListener("close", refreshShelf);
+byId("retry-storage").addEventListener("click", () => {
+  if (!ready) loadShelf();
+  else if (hasUnsavedChanges()) flushChanges();
+  else requestRefresh();
+});
+byId("emergency-backup").addEventListener("click", exportBackup);
 
 window.addEventListener("beforeunload", event => {
-  if (dirty) {
+  if (hasUnsavedChanges()) {
     event.preventDefault();
     event.returnValue = "";
   }
@@ -239,8 +391,8 @@ function renderHome() {
   const hero = element("div", undefined, "hero");
   const intro = element("div");
   intro.append(element("h2", "自分だけの書架"),
-    element("p", "シリーズ、章、話に分けて、文章をまとめておけます。"),
-    button("＋ シリーズを作る", () => titleDialog(), "primary"));
+    element("p", "シリーズ、章、話に分けて、文章をまとめておけます。"));
+  if (ready) intro.append(button("＋ シリーズを作る", () => titleDialog(), "primary"));
   const art = element("div", undefined, "book-art");
   art.setAttribute("aria-hidden", "true");
   art.append(element("i"), element("i"), element("i"));
@@ -275,15 +427,15 @@ function renderItem(item) {
   const meta = element("p", summary(node, depth), "meta");
   header.append(meta);
   const actions = element("div", undefined, "actions");
-  if (depth < 2) actions.append(button("＋ " + LABEL[depth + 1], () => titleDialog(item), "primary"));
-  if (depth === 1) actions.append(button("Markdownで話を追加", () => bulkDialog(node)));
+  if (ready && depth < 2) actions.append(button("＋ " + LABEL[depth + 1], () => titleDialog(item), "primary"));
+  if (ready && depth === 1) actions.append(button("Markdownで話を追加", () => bulkDialog(node)));
   const copy = button(depth === 2 ? "本文をコピー" : LABEL[depth] + "をコピー", () => copyText(item));
   if (depth === 2) copy.disabled = !node.body.length;
   else copy.disabled = metrics(node).stories === 0;
   actions.append(copy);
   const random = button("ここからランダム", () => openRandom(node.id));
   if (depth < 2 && metrics(node).stories) actions.append(random);
-  actions.append(button("整理", () => organize(item, siblings.indexOf(node))));
+  if (ready) actions.append(button("整理", () => organize(item, siblings.indexOf(node))));
   header.append(actions);
   content.append(breadcrumbs, header);
 
@@ -296,6 +448,7 @@ function renderItem(item) {
   label.htmlFor = "body-input";
   const input = element("textarea");
   input.id = "body-input";
+  input.readOnly = !ready;
   input.placeholder = "ここに文章を貼り付けるか、直接入力できます。";
   input.value = node.body;
   const footer = element("div", undefined, "editor-footer");
@@ -308,14 +461,23 @@ function renderItem(item) {
     node.body = input.value;
     meta.textContent = summary(node, depth);
     copy.disabled = !node.body.length;
-    save();
+    save([node], false);
     if (search.value.trim()) renderShelf();
   });
 }
 
 function render() {
+  byId("add-series").disabled = !ready;
+  byId("backup").disabled = loading || (!ready && !legacyCopyAvailable);
+  search.disabled = loading || (!ready && !legacyCopyAvailable);
   renderShelf();
   content.replaceChildren();
+  updateSaveStatus();
+  if (loading) {
+    content.append(element("p", "本棚を読み込み中…", "empty"));
+    return;
+  }
+  if (!ready && !legacyCopyAvailable) return;
   const item = entries().find(entry => entry.node.id === selection);
   if (item) renderItem(item);
   else renderHome();
@@ -359,7 +521,7 @@ function titleDialog(parent, editing) {
       (parent ? parent.node.children : shelf.series).push(node);
     }
     search.value = "";
-    save();
+    save(!editing && depth === 2 ? [node] : []);
     dialog.close();
     openItem(node.id);
   });
@@ -448,14 +610,14 @@ function bulkDialog(chapter, draft = "") {
       list.append(row);
     }
     const edit = button("入力に戻る", () => bulkDialog(chapter, input.value));
-    const add = button(number.format(stories.length) + "話を追加", () => {
+    const add = button(number.format(stories.length) + "話を追加", async () => {
       const newStories = stories.map(story => ({ id: crypto.randomUUID(), ...story }));
-      chapter.children.push(...newStories);
+      for (const story of newStories) chapter.children.push(story);
       expanded.add(chapter.id);
-      save();
+      const saved = save(newStories);
       dialog.close();
       openItem(chapter.id);
-      if (!storageError) toast(number.format(newStories.length) + "話を追加しました。");
+      if (await saved) toast(number.format(newStories.length) + "話を追加しました。");
     }, "primary");
     const controls = element("div", undefined, "dialog-actions");
     controls.append(edit, add);
@@ -553,7 +715,8 @@ function exportBackup() {
 
 byId("backup").addEventListener("click", () => {
   const controls = element("div", undefined, "actions");
-  controls.append(button("書き出す", exportBackup, "primary"), button("読み込む…", () => byId("import-file").click()));
+  controls.append(button("書き出す", exportBackup, "primary"));
+  if (ready) controls.append(button("読み込む…", () => byId("import-file").click()));
   showDialog("バックアップ", element("p", "本棚のデータはこのブラウザに保存されます。別の端末やブラウザに移すときは、JSONを書き出して読み込んでください。"), controls);
 });
 
@@ -568,19 +731,18 @@ byId("import-file").addEventListener("change", async event => {
     toast("本棚のバックアップとして読み込めませんでした。");
     return;
   }
-  confirmAction("バックアップを読み込みますか？", "現在の本棚を、選んだファイルの内容に置き換えます。", "置き換える", () => {
+  confirmAction("バックアップを読み込みますか？", "現在の本棚を、選んだファイルの内容に置き換えます。", "置き換える", async () => {
     shelf = restored;
     expanded.clear();
     selection = null;
     search.value = "";
-    save();
+    const saved = save(entries().filter(item => item.depth === 2).map(item => item.node));
     render();
-    if (!storageError) toast("バックアップを読み込みました。");
+    if (await saved) toast("バックアップを読み込みました。");
   });
 });
 
 byId("add-series").addEventListener("click", () => titleDialog());
 byId("random").addEventListener("click", () => openRandom());
 search.addEventListener("input", renderShelf);
-render();
-if (storageError) toast("保存済みの本棚を読み込めませんでした。");
+loadShelf();
