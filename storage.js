@@ -10,12 +10,15 @@ const shelfStore = (() => {
   function open() {
     if (connection) return connection;
     connection = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DATABASE, 1);
+      const request = indexedDB.open(DATABASE, 2);
       let blocked = false;
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        db.createObjectStore(LAYOUT);
-        db.createObjectStore(BODIES, { keyPath: "id" });
+      request.onupgradeneeded = event => {
+        if (event.oldVersion === 0) {
+          const db = request.result;
+          db.createObjectStore(LAYOUT);
+          db.createObjectStore(BODIES, { keyPath: "id" });
+        }
+        // Version 2 keeps older tabs from writing a layout that omits synopses.
       };
       request.onerror = () => reject(request.error);
       request.onblocked = () => {
@@ -69,13 +72,15 @@ const shelfStore = (() => {
     });
   }
 
+  function itemMetadata({ id, title, synopsis }) {
+    return synopsis ? { id, title, synopsis } : { id, title };
+  }
+
   function mapStories(series, transform) {
     return series.map(book => ({
-      id: book.id,
-      title: book.title,
+      ...itemMetadata(book),
       children: book.children.map(chapter => ({
-        id: chapter.id,
-        title: chapter.title,
+        ...itemMetadata(chapter),
         children: chapter.children.map(transform)
       }))
     }));
@@ -98,8 +103,7 @@ const shelfStore = (() => {
         whenReady(bodies.getAll(), records => {
           const textById = new Map(records.map(({ id, body }) => [id, body]));
           const series = mapStories(head.series, story => ({
-            id: story.id,
-            title: story.title,
+            ...itemMetadata(story),
             body: textById.get(story.id)
           }));
           done({ revision: head.revision, shelf: { version: head.version, series } });
@@ -111,7 +115,7 @@ const shelfStore = (() => {
   async function write(expectedRevision, shelf, changedStories, layoutChanged) {
     const revision = crypto.randomUUID();
     const records = [];
-    const series = layoutChanged ? mapStories(shelf.series, ({ id, title }) => ({ id, title })) : undefined;
+    const series = layoutChanged ? mapStories(shelf.series, itemMetadata) : undefined;
 
     if (changedStories.size) {
       for (const book of shelf.series) {

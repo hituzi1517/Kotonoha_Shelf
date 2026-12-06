@@ -44,12 +44,14 @@ function validateShelf(data) {
       if (!node || typeof node.id !== "string" || !node.id || ids.has(node.id) ||
           typeof node.title !== "string" || !node.title.trim()) throw new Error("項目の形式が異なります");
       ids.add(node.id);
+      const item = { id: node.id, title: node.title };
+      if (typeof node.synopsis === "string" && node.synopsis) item.synopsis = node.synopsis;
       if (depth === 2) {
         if (typeof node.body !== "string") throw new Error("本文の形式が異なります");
-        return { id: node.id, title: node.title, body: node.body };
+        return { ...item, body: node.body };
       }
       if (!Array.isArray(node.children)) throw new Error("階層の形式が異なります");
-      return { id: node.id, title: node.title, children: validate(node.children, depth + 1) };
+      return { ...item, children: validate(node.children, depth + 1) };
     });
   }
   return { version: 1, series: validate(data.series, 0) };
@@ -82,11 +84,11 @@ function hasUnsavedChanges() {
 
 function updateSaveStatus() {
   const unsaved = hasUnsavedChanges();
-  const status = byId("save-status");
-  if (status) {
-    if (!ready) status.textContent = "旧版の保存内容";
-    else if (unsaved) status.textContent = storageError ? "未保存" : "保存中…";
-    else status.textContent = "自動保存済み";
+  let statusText = "自動保存済み";
+  if (!ready) statusText = "旧版の保存内容";
+  else if (unsaved) statusText = storageError ? "未保存" : "保存中…";
+  for (const status of content.querySelectorAll("[data-save-status]")) {
+    status.textContent = statusText;
   }
 
   const notice = byId("storage-notice");
@@ -437,7 +439,7 @@ function renderItem(item) {
   if (depth < 2 && metrics(node).stories) actions.append(random);
   if (ready) actions.append(button("整理", () => organize(item, siblings.indexOf(node))));
   header.append(actions);
-  content.append(breadcrumbs, header);
+  content.append(breadcrumbs, header, synopsisField(node));
 
   if (depth < 2) {
     if (node.children.length) content.append(cards(node.children, depth + 1));
@@ -453,10 +455,9 @@ function renderItem(item) {
   input.value = node.body;
   const footer = element("div", undefined, "editor-footer");
   const status = element("span");
-  status.id = "save-status";
+  status.dataset.saveStatus = "";
   footer.append(status, element("span", "文字数は空白を含み、改行を除きます。"));
   content.append(label, input, footer);
-  updateSaveStatus();
   input.addEventListener("input", () => {
     node.body = input.value;
     meta.textContent = summary(node, depth);
@@ -466,21 +467,43 @@ function renderItem(item) {
   });
 }
 
+function synopsisField(node) {
+  const section = element("div", undefined, "synopsis");
+  const heading = element("div", undefined, "synopsis-heading");
+  const label = element("label", "あらすじ・メモ");
+  label.htmlFor = "synopsis-input";
+  const status = element("span", undefined, "synopsis-status");
+  status.dataset.saveStatus = "";
+  heading.append(label, status);
+  const input = element("textarea");
+  input.id = "synopsis-input";
+  input.rows = 2;
+  input.placeholder = "短いあらすじやメモを入力";
+  input.value = node.synopsis ?? "";
+  input.readOnly = !ready;
+  input.addEventListener("input", () => {
+    if (input.value) node.synopsis = input.value;
+    else delete node.synopsis;
+    save();
+  });
+  section.append(heading, input);
+  return section;
+}
+
 function render() {
   byId("add-series").disabled = !ready;
   byId("backup").disabled = loading || (!ready && !legacyCopyAvailable);
   search.disabled = loading || (!ready && !legacyCopyAvailable);
   renderShelf();
   content.replaceChildren();
-  updateSaveStatus();
   if (loading) {
     content.append(element("p", "本棚を読み込み中…", "empty"));
-    return;
+  } else if (ready || legacyCopyAvailable) {
+    const item = entries().find(entry => entry.node.id === selection);
+    if (item) renderItem(item);
+    else renderHome();
   }
-  if (!ready && !legacyCopyAvailable) return;
-  const item = entries().find(entry => entry.node.id === selection);
-  if (item) renderItem(item);
-  else renderHome();
+  updateSaveStatus();
 }
 
 function showDialog(title, ...children) {
